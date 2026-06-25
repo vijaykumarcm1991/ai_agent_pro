@@ -1,0 +1,11 @@
+version: '3.8'
+services:
+  agent:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - .:/workspace
+    working_dir: /workspace
+    stdin_open: true # equivalent to -i
+    tty: true        # equivalent to -t

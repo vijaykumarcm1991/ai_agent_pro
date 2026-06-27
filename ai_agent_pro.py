@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-AI Agent Pro v2 - An autonomous software engineering assistant.
-Configured for Docker deployment with .env file support.
+AI Agent Pro v2 - An autonomous software engineering assistant with Long-Term Memory.
 """
 
 import os
@@ -37,6 +36,8 @@ except ImportError:
 console = Console()
 CONFIG_FILE = "ai_agent_config.json"
 SESSION_FILE = "ai_agent_session.json"
+MEMORY_FILE = "agent_memory.jsonl"  # The Tape Recorder
+FACTS_FILE = "agent_facts.md"       # The Notebook
 LOG_FILE = "ai_agent.log"
 MAX_ITERATIONS = 20
 MAX_RETRIES = 3
@@ -44,7 +45,6 @@ RETRY_BACKOFF = 1.5
 READ_TRUNCATE = 50_000
 INJECT_TRUNCATE = 30_000
 
-# Global flag to track if the current model supports tool use
 TOOLS_ENABLED = True
 
 # ----------------------------------------------------------------------
@@ -75,6 +75,7 @@ Guidelines:
 6. Current working directory: {cwd}
 {git_context}
 {project_rules}
+{permanent_memory}
 """
 
 # ----------------------------------------------------------------------
@@ -143,6 +144,17 @@ TOOLS = [
     {"type": "function", "function": {"name": "undo_last_change",
       "description": "Undo the most recent file change made by the agent (restore from .bak).",
       "parameters": {"type": "object", "properties": {}, "required": []}}},
+    # --- NEW MEMORY TOOLS ---
+    {"type": "function", "function": {"name": "save_memory_note",
+      "description": "Save a permanent fact, decision, or code snippet to long-term memory. This will be loaded into context in future sessions.",
+      "parameters": {"type": "object",
+                     "properties": {"note": {"type": "string"}},
+                     "required": ["note"]}}},
+    {"type": "function", "function": {"name": "search_history",
+      "description": "Search the entire past conversation history (agent_memory.jsonl) for a keyword. Use this if you need to recall something discussed previously.",
+      "parameters": {"type": "object",
+                     "properties": {"keyword": {"type": "string"}},
+                     "required": ["keyword"]}}}
 ]
 
 PROVIDERS = {
@@ -188,8 +200,6 @@ def setup_config() -> Dict:
     choice = Prompt.ask("Select provider", choices=list(PROVIDERS.keys()), default="1")
     provider = PROVIDERS[choice]
 
-    # We no longer save the API key to the config file!
-    # Just check if it's in the environment to warn the user if it's missing.
     api_key = os.getenv(provider["env_key"])
     if not api_key:
         console.print(f"[yellow]Warning: {provider['env_key']} not found in environment.[/yellow]")
@@ -217,17 +227,15 @@ def get_client(config: Dict) -> OpenAI:
         headers = {"HTTP-Referer": "https://github.com/local-ai-agent",
                    "X-Title": "AI Agent Pro"}
     
-    # Fetch the API key from environment variables based on the saved provider choice
     provider_choice = config.get("provider_choice")
     if provider_choice in PROVIDERS:
         env_key = PROVIDERS[provider_choice]["env_key"]
     else:
-        env_key = "CUSTOM_API_KEY"  # Fallback for older configs
+        env_key = "CUSTOM_API_KEY"
         
-    api_key = os.getenv(env_key) or config.get("api_key") # Fallback to config just in case
+    api_key = os.getenv(env_key) or config.get("api_key")
     
     if not api_key:
-        # If it's not in the environment, prompt securely without saving to disk
         api_key = Prompt.ask(f"Enter API Key for {config.get('provider_name', 'provider')}", password=True)
 
     return OpenAI(api_key=api_key,
@@ -243,20 +251,17 @@ def fetch_models(client: OpenAI, provider_choice: str) -> List[str]:
         models = client.models.list()
         model_ids = [m.id for m in models.data]
         
-        if provider_choice == "1": # OpenRouter
+        if provider_choice == "1": 
             zhipu_models = [m for m in model_ids if "zhipu" in m.lower() or "glm" in m.lower()]
             free_models = [m for m in model_ids if ":free" in m]
-            
             prioritized = zhipu_models + free_models
             seen = set()
             unique_prioritized = [m for m in prioritized if not (m in seen or seen.add(m))]
-            
             if unique_prioritized:
                 return unique_prioritized
             return sorted(model_ids)
             
-        elif provider_choice == "2": # NVIDIA NIM
-            # Dynamically filter by top providers
+        elif provider_choice == "2": 
             top_providers = (
                 "nvidia/", "meta/", "google/", "mistralai/", "qwen/", 
                 "microsoft/", "openai/", "deepseek", "minimax", "moonshot", 
@@ -293,7 +298,6 @@ def choose_model(models: List[str], current: Optional[str] = None) -> str:
             marker = " ← current" if m == current else ""
             console.print(f"  [yellow]{absolute_idx}[/yellow]. {m}{marker}")
             
-        # Build navigation hints
         nav_hints = []
         if current_page > 0:
             nav_hints.append("[magenta]p[/magenta]=prev")
@@ -336,7 +340,7 @@ def get_model_context_length(model: str) -> int:
     return DEFAULT_CONTEXT_LENGTH
 
 # ----------------------------------------------------------------------
-# Context
+# Context & Memory
 # ----------------------------------------------------------------------
 def get_git_context() -> str:
     try:
@@ -357,6 +361,26 @@ def get_project_rules() -> str:
             except Exception:
                 pass
     return ""
+
+def get_permanent_memory() -> str:
+    """Reads the agent_facts.md file to inject into the system prompt."""
+    path = Path(FACTS_FILE)
+    if path.exists():
+        try:
+            content = path.read_text(encoding='utf-8', errors='ignore').strip()
+            if content:
+                return f"\n\nPermanent Agent Memory:\n{content}"
+        except Exception:
+            pass
+    return ""
+
+def append_to_history(role: str, content: str):
+    """Appends every message to agent_memory.jsonl for infinite recall."""
+    try:
+        with open(MEMORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": datetime.now().isoformat(), "role": role, "content": content}) + "\n")
+    except Exception as e:
+        log.warning(f"Failed to write to memory file: {e}")
 
 # ----------------------------------------------------------------------
 # Change History
@@ -502,7 +526,8 @@ def make_unified_diff(path: Path, old_text: str, new_text: str) -> str:
 # ----------------------------------------------------------------------
 def ask_permission(tool_name: str, args: dict, config: Dict, auto_approve: bool) -> bool:
     if auto_approve or tool_name in ("read_file", "list_directory", "file_info",
-                                      "search_files", "git_diff", "undo_last_change"):
+                                      "search_files", "git_diff", "undo_last_change", 
+                                      "search_history", "save_memory_note"):
         return True
     console.print(f"\n[bold yellow]⚠️  Permission Required for:[/bold yellow] [cyan]{tool_name}[/cyan]")
     if tool_name == "execute_command":
@@ -676,6 +701,37 @@ def execute_tool(tool_name: str, args: dict, config: Dict, history: ChangeHistor
 
         if tool_name == "undo_last_change":
             return history.undo_last()
+            
+        # --- NEW MEMORY TOOLS EXECUTION ---
+        if tool_name == "save_memory_note":
+            note = args["note"]
+            with open(FACTS_FILE, "a", encoding="utf-8") as f:
+                f.write(f"- {note}\n")
+            return "Saved to permanent memory. I will remember this in future sessions."
+
+        if tool_name == "search_history":
+            keyword = args["keyword"]
+            if not os.path.exists(MEMORY_FILE):
+                return "No history found."
+            matches = []
+            try:
+                with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if keyword.lower() in line.lower():
+                            try:
+                                entry = json.loads(line)
+                                content = entry.get("content", "")
+                                if len(content) > 500:
+                                    content = content[:500] + "..."
+                                matches.append(f"[{entry.get('ts', '')[:19]}] {entry.get('role')}: {content}")
+                                if len(matches) >= 10:
+                                    matches.append("... (truncated, be more specific)")
+                                    break
+                            except json.JSONDecodeError:
+                                continue
+            except Exception as e:
+                return f"Error reading memory: {e}"
+            return "\n".join(matches) if matches else "No matches found in history."
 
         return f"Unknown tool: {tool_name}"
 
@@ -739,7 +795,7 @@ def get_multiline_input(editor: str = "nano") -> Optional[str]:
     return "\n".join(lines).strip() or ""
 
 # ----------------------------------------------------------------------
-# Session persistence
+# Session persistence & Context Management
 # ----------------------------------------------------------------------
 def _msg_to_dict(m: Any) -> Dict:
     if isinstance(m, dict):
@@ -780,6 +836,18 @@ def load_session() -> Optional[Dict]:
             return None
     return None
 
+def trim_context(messages: List[Dict], max_context: int) -> List[Dict]:
+    """If context is too large, drop older messages (but keep system prompt and last 10 messages)."""
+    # Rough estimate: 1 token ~ 4 chars
+    max_chars = max_context * 3 
+    
+    while sum(len(json.dumps(m)) for m in messages) > max_chars and len(messages) > 6:
+        # Remove the second message (index 1) to keep the system prompt at index 0
+        messages.pop(1)
+        console.print("[dim blue]🧹 Context trimmed older messages to fit token limit. (Use /history search to recall)[/dim blue]")
+        
+    return messages
+
 # ----------------------------------------------------------------------
 # API call with retry
 # ----------------------------------------------------------------------
@@ -792,10 +860,9 @@ def call_llm(client: OpenAI, model: str, messages: List[Dict]) -> Any:
                 "model": model,
                 "messages": messages,
                 "temperature": 0.3,
-                "max_tokens": 4096,  # Explicitly limit output tokens to prevent provider 400 errors
+                "max_tokens": 4096,
                 "stream": False,
             }
-            # Only pass tools if the model supports them
             if TOOLS_ENABLED:
                 kwargs["tools"] = TOOLS
                 kwargs["tool_choice"] = "auto"
@@ -808,13 +875,11 @@ def call_llm(client: OpenAI, model: str, messages: List[Dict]) -> Any:
             time.sleep(wait)
         except APIError as e:
             err_str = str(e).lower()
-            # If the model doesn't support tools, disable them and retry
             if "support tool use" in err_str or "tool" in err_str and "404" in err_str:
                 if TOOLS_ENABLED:
                     console.print("[bold red]⚠️ The selected model does not support Tool Use. Disabling tools for this session.[/bold red]")
-                    console.print("[yellow]Note: The agent will only be able to chat. It cannot read/write files or run commands. Use /model to switch to a model that supports tools (like Llama 3.3 70B or GPT-4o).[/yellow]")
                     TOOLS_ENABLED = False
-                    continue # Retry immediately without tools
+                    continue
             last_exc = e
             console.print(f"[red]API error: {e}[/red]")
             break
@@ -833,6 +898,8 @@ def run_agent_loop(client: OpenAI, model: str, messages: List[Dict],
     auto_approve = config.get("auto_approve", False)
     for step in range(MAX_ITERATIONS):
         try:
+            # Trim context before sending to prevent 400 errors
+            messages = trim_context(messages, max_context)
             response = call_llm(client, model, messages)
         except Exception as e:
             console.print(f"[bold red]API Error:[/bold red] {e}")
@@ -843,11 +910,14 @@ def run_agent_loop(client: OpenAI, model: str, messages: List[Dict],
             if total_tokens > 0.8 * max_context:
                 console.print(f"[yellow]⚠️  Token usage: {total_tokens}/{max_context} "
                               f"({100*total_tokens/max_context:.0f}%)[/yellow]")
-                if total_tokens > max_context:
-                    console.print("[red]Context limit exceeded! Consider /clear.[/red]")
 
         msg = response.choices[0].message
-        messages.append(_msg_to_dict(msg))
+        msg_dict = _msg_to_dict(msg)
+        messages.append(msg_dict)
+        
+        # Save assistant response to long-term memory file
+        if msg_dict.get("content"):
+            append_to_history("assistant", msg_dict["content"])
 
         if msg.tool_calls:
             for tool_call in msg.tool_calls:
@@ -876,14 +946,19 @@ def run_agent_loop(client: OpenAI, model: str, messages: List[Dict],
                 elif tool_name == "search_files":
                     console.print(Panel(tool_result[:1500],
                                         title="🔍 Search Results", border_style="cyan"))
+                elif tool_name == "search_history":
+                    console.print(Panel(tool_result[:1500],
+                                        title="🧠 Memory Recall", border_style="magenta"))
                 else:
                     console.print(f"[dim]{tool_result[:300]}[/dim]")
 
-                messages.append({
+                tool_msg = {
                     "role": "tool",
                     "tool_call_id": tool_call.id,
                     "content": tool_result,
-                })
+                }
+                messages.append(tool_msg)
+                append_to_history("tool", tool_result)
         else:
             if msg.content:
                 try:
@@ -906,7 +981,7 @@ def run_agent_loop(client: OpenAI, model: str, messages: List[Dict],
 HELP_TEXT = """
 [bold cyan]Slash Commands[/bold cyan]
   /help        Show this help
-  /clear       Clear conversation (keep system prompt)
+  /clear       Clear conversation (keep system prompt & memory)
   /tokens      Show token usage
   /save        Save session now
   /diff        Show recent changes (change history)
@@ -916,6 +991,7 @@ HELP_TEXT = """
   /auto        Toggle auto-approve mode
   /rules       Re-read project rules file
   /log         Show last 20 log lines
+  /memory      Show permanent agent facts
   /exit, /quit Exit
 
 [bold cyan]Special Tokens[/bold cyan]
@@ -927,7 +1003,6 @@ HELP_TEXT = """
 def handle_slash(cmd: str, ctx: Dict) -> Optional[str]:
     parts = cmd.split(maxsplit=1)
     name = parts[0].lower()
-    arg = parts[1] if len(parts) > 1 else ""
 
     if name in ("/exit", "/quit"):
         return "exit"
@@ -936,7 +1011,7 @@ def handle_slash(cmd: str, ctx: Dict) -> Optional[str]:
     elif name == "/clear":
         ctx["messages"] = [ctx["messages"][0]]
         ctx["total_tokens"] = 0
-        console.print("[green]✅ Conversation cleared.[/green]")
+        console.print("[green]✅ Conversation cleared. (Permanent memory retained)[/green]")
     elif name == "/tokens":
         console.print(f"Tokens used: [magenta]{ctx['total_tokens']}[/magenta] / "
                       f"{ctx['max_context']} "
@@ -970,6 +1045,9 @@ def handle_slash(cmd: str, ctx: Dict) -> Optional[str]:
     elif name == "/rules":
         ctx["messages"][0]["content"] = build_system_prompt()
         console.print("[green]✅ System prompt refreshed.[/green]")
+    elif name == "/memory":
+        mem = get_permanent_memory() or "No permanent facts saved yet."
+        console.print(Panel(mem, title="Permanent Memory", border_style="magenta"))
     elif name == "/log":
         try:
             with open(LOG_FILE, "r") as f:
@@ -986,6 +1064,7 @@ def build_system_prompt() -> str:
         cwd=os.getcwd(),
         git_context=get_git_context(),
         project_rules=get_project_rules(),
+        permanent_memory=get_permanent_memory(),
     )
 
 # ----------------------------------------------------------------------
@@ -1019,6 +1098,7 @@ def chat_loop(client: OpenAI, model: str, config: Dict,
     if single_query:
         processed = process_user_input(single_query)
         messages.append({"role": "user", "content": processed})
+        append_to_history("user", processed)
         ctx["total_tokens"] = run_agent_loop(client, model, messages,
                                              total_tokens, max_context, config, history)
         save_session(messages, model, ctx["total_tokens"])
@@ -1043,6 +1123,8 @@ def chat_loop(client: OpenAI, model: str, config: Dict,
         messages[0]["content"] = build_system_prompt()
         processed = process_user_input(user_input)
         messages.append({"role": "user", "content": processed})
+        append_to_history("user", processed)
+        
         ctx["total_tokens"] = run_agent_loop(client, model, messages,
                                              ctx["total_tokens"],
                                              ctx["max_context"], config, history)
@@ -1053,7 +1135,6 @@ def chat_loop(client: OpenAI, model: str, config: Dict,
 # CLI entry
 # ----------------------------------------------------------------------
 def main():
-    # global declaration MUST be at the very top of the function
     global CONFIG_FILE, SESSION_FILE
 
     parser = argparse.ArgumentParser(description="AI Agent Pro v2 - Autonomous CLI assistant")
@@ -1070,7 +1151,6 @@ def main():
     if not config:
         config = setup_config()
     else:
-        # Always ask if the user wants to keep the current provider or change it
         console.print(f"\n[bold cyan]Current Provider:[/bold cyan] {config.get('provider_name', 'Unknown')}")
         change = Prompt.ask("Do you want to select a different provider?", choices=["y", "n"], default="n")
         if change == "y":
@@ -1080,8 +1160,6 @@ def main():
         config["auto_approve"] = True
 
     client = get_client(config)
-    
-    # Always fetch models and ask the user which one to use
     models = fetch_models(client, config["provider_choice"])
     selected_model = choose_model(models)
 
